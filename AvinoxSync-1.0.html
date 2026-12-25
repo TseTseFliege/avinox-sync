@@ -1,0 +1,292 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>AvinoxSync 1.0</title>
+<!--
+AvinoxSync 1.0: liest Fahrten per Bluetooth vom Avinox-Antrieb. Unabhängiges Projekt, nicht von DJI/Avinox.
+Protokoll und Dateiformat portiert aus ZevoSync, https://github.com/Pr0zak/zevosync
+
+MIT License. Copyright (c) 2026 Pr0zak
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the Software without restriction, including without limitation
+the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and
+to permit persons to whom the Software is furnished to do so, subject to the following conditions:
+The above copyright notice and this permission notice shall be included in all copies or substantial portions of
+the Software.
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO
+THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF
+CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+IN THE SOFTWARE.
+-->
+<style>
+:root{color-scheme:light dark;--bg:#f3f4f1;--card:#fff;--ink:#1b1f1d;--mut:#5d6661;--line:#d9ddd8;--acc:#0b6b4f;--on:#fff;--bad:#a92c1d}
+@media(prefers-color-scheme:dark){:root{--bg:#121514;--card:#1c211f;--ink:#edf1ee;--mut:#9ba6a0;--line:#323a36;--acc:#5fd3a8;--on:#0c1a14;--bad:#ff9584}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:17px/1.45 -apple-system,system-ui,sans-serif}
+main{max-width:560px;margin:auto;padding:24px 16px calc(40px + env(safe-area-inset-bottom))}
+h1{font-size:26px;margin:0}h2{font-size:19px;margin:0 0 10px}
+.v,.mut{color:var(--mut);font-size:15px}
+section{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:16px;margin-top:16px}
+button{font:inherit;font-weight:600;min-height:48px;padding:10px 16px;border-radius:10px;border:1px solid var(--line);background:transparent;color:var(--ink);width:100%;margin-top:10px}
+button.p{background:var(--acc);border-color:var(--acc);color:var(--on)}
+button:disabled{opacity:.45}
+button:focus-visible{outline:3px solid var(--acc);outline-offset:2px}
+.ride{display:flex;justify-content:space-between;gap:12px;text-align:left;font-weight:500}
+.ride span:last-child{color:var(--mut);white-space:nowrap}
+#status{margin:12px 0 0}#status.bad{color:var(--bad)}
+progress{width:100%;height:10px;accent-color:var(--acc);margin-top:12px}
+dl{display:grid;grid-template-columns:1fr auto;gap:8px 16px;margin:0}dd{margin:0;font-weight:600;font-variant-numeric:tabular-nums;text-align:right}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;font-size:13px;margin:10px 0 0}
+ol{padding-left:22px;margin:0}[hidden]{display:none!important}
+</style>
+</head>
+<body><main>
+<h1>AvinoxSync</h1><div class="v">Version 1.0 · liest nur, ändert keine Einstellungen am Bike</div>
+
+<section><h2>Bike verbinden</h2>
+<ol class="mut"><li>Avinox-App ganz schließen.</li><li>Bike einschalten und daneben bleiben.</li><li>Verbinden und das Gerät „AVINOX…“ wählen.</li></ol>
+<button class="p" id="connect">Verbinden</button>
+<button id="connectAll">Bike fehlt in der Liste: alle Geräte zeigen</button>
+<p id="status" role="status">Nicht verbunden.</p>
+<progress id="prog" max="100" value="0" aria-label="Fortschritt" hidden></progress>
+</section>
+
+<section id="ridesBox" hidden><h2>Fahrten auf dem Bike</h2><div class="mut">Antippen lädt die Fahrt. Eine lange Tour kann mehrere Minuten dauern. Bildschirm anlassen.</div><div id="rides"></div><button id="more">Ältere anzeigen</button></section>
+
+<section id="resBox" hidden><h2 id="resTitle"></h2><dl id="res"></dl>
+<p class="mut">Durchschnitte zählen Pausen mit. Die Datei enthält deine GPS-Strecke und die Seriennummer des Antriebs.</p>
+<button class="p" id="save">Datei speichern oder teilen</button>
+<button id="copy">Speichern klappt nicht: als Text kopieren</button></section>
+
+<section><h2>Protokoll</h2><div class="mut">Ohne Standort und Seriennummer. Bei Problemen kopieren und schicken.</div><button id="copyLog">Protokoll kopieren</button><pre id="log"></pre></section>
+</main>
+<script>
+'use strict';
+const $=id=>document.getElementById(id);
+const u16=(b,o)=>b[o]|b[o+1]<<8, u32=(b,o)=>(b[o]|b[o+1]<<8|b[o+2]<<16|b[o+3]<<24)>>>0;
+const le32=v=>[v&255,v>>>8&255,v>>>16&255,v>>>24&255];
+const hex=b=>Array.from(b.slice(0,16),x=>x.toString(16).padStart(2,'0')).join('');
+const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+const lines=[];
+function log(s){lines.push(new Date().toLocaleTimeString('de-DE')+' '+s);$('log').textContent=lines.join('\n')}
+function status(s,bad){$('status').textContent=s;$('status').className=bad?'bad':'';log(s)}
+
+// ---- DUML-Rahmen ----
+const table=p=>Array.from({length:256},(_,i)=>{for(let k=0;k<8;k++)i=i&1?i>>>1^p:i>>>1;return i});
+const T8=table(0x8C),T16=table(0x8408);
+const crc8=(b,n)=>{let c=0x77;for(let i=0;i<n;i++)c=T8[(c^b[i])&255];return c};
+const crc16=(b,n)=>{let c=0x3692;for(let i=0;i<n;i++)c=c>>>8^T16[(c^b[i])&255];return c};
+const PHONE=2,BIKE=5,REQ=0x40,PUSH=0x20,ACK=0xC0;
+function encode(seq,set,id,payload,type=REQ){
+  const n=13+payload.length,f=new Uint8Array(n);
+  f[0]=0x55;f[1]=n&255;f[2]=n>>8|4;f[3]=crc8(f,3);f[4]=PHONE;f[5]=BIKE;f[6]=seq&255;f[7]=seq>>8;f[8]=type;f[9]=set;f[10]=id;
+  f.set(payload,11);const c=crc16(f,n-2);f[n-2]=c&255;f[n-1]=c>>8;return f;
+}
+class Decoder{
+  constructor(){this.buf=new Uint8Array(0)}
+  push(chunk){
+    const b=new Uint8Array(this.buf.length+chunk.length);b.set(this.buf);b.set(chunk,this.buf.length);
+    const out=[];let i=0;
+    while(i+13<=b.length){
+      if(b[i]!==0x55){i++;continue}
+      const n=b[i+1]|(b[i+2]&3)<<8;
+      if(n<13||crc8(b.subarray(i,i+3),3)!==b[i+3]){i++;continue}
+      if(i+n>b.length)break;
+      const f=b.subarray(i,i+n);
+      if(crc16(f,n-2)!==u16(f,n-2)){i++;continue}
+      out.push({src:f[4],dst:f[5],seq:u16(f,6),type:f[8],set:f[9],id:f[10],p:f.slice(11,n-2)});i+=n;
+    }
+    this.buf=b.slice(i);return out;
+  }
+}
+
+// ---- Bluetooth ----
+const uuid=v=>'0000'+v+'-0000-1000-8000-00805f9b34fb';
+class Link{
+  constructor(device){this.device=device;this.q=[];this.wait=null;this.open=false;this.seq=Date.now()&0x7fff;this.dec=new Decoder();this.tx=Promise.resolve()}
+  async connect(){
+    this.lost=()=>{if(!this.open)return;this.open=false;if(this.wait)this.wait();status('Verbindung getrennt.',true);refresh()};
+    this.device.addEventListener('gattserverdisconnected',this.lost);
+    const g=await limit(this.device.gatt.connect(),20000,'Das Bike antwortet nicht.');
+    log('Verbunden, suche Dienst FFF0');
+    const s=await limit(g.getPrimaryService(uuid('fff0')),15000,'Dienst FFF0 nicht gefunden.');
+    this.w=await limit(s.getCharacteristic(uuid('fff5')),10000,'FFF5 nicht gefunden.');
+    this.n=await limit(s.getCharacteristic(uuid('fff4')),10000,'FFF4 nicht gefunden.');
+    this.n.addEventListener('characteristicvaluechanged',e=>{
+      const v=e.target.value;
+      for(const f of this.dec.push(new Uint8Array(v.buffer,v.byteOffset,v.byteLength)))this.q.push(f);
+      if(this.wait)this.wait();
+    });
+    await limit(this.n.startNotifications(),15000,'Benachrichtigungen lassen sich nicht einschalten.');
+    this.open=true;log('Dienst gefunden, Empfang eingeschaltet');
+  }
+  close(){this.open=false;this.device.removeEventListener('gattserverdisconnected',this.lost);try{this.device.gatt.disconnect()}catch(e){}}
+  send(f){
+    const run=()=>this.w.writeValueWithoutResponse?this.w.writeValueWithoutResponse(f):this.w.writeValue(f);
+    const r=this.tx.then(run);this.tx=r.catch(()=>{});return r;
+  }
+  async next(ms){
+    const end=Date.now()+ms;
+    for(;;){
+      if(this.q.length)return this.q.shift();
+      if(!this.open)throw Error('Verbindung getrennt.');
+      const left=end-Date.now();if(left<=0)return null;
+      await new Promise(r=>{const t=setTimeout(r,left);this.wait=()=>{clearTimeout(t);r()}});this.wait=null;
+    }
+  }
+  async request(set,id,payload){
+    for(let a=0;a<3;a++){
+      const seq=this.seq++&0xffff,end=Date.now()+3000;
+      await limit(this.send(encode(seq,set,id,payload)),5000,'Senden an das Bike klappt nicht.');
+      for(let f;(f=await this.next(Math.max(0,end-Date.now())));)
+        if(f.src===BIKE&&f.dst===PHONE&&f.set===set&&f.id===id&&f.seq===seq)return f.p;
+      log(`Keine Antwort auf ${set.toString(16)}/${id.toString(16)}, Versuch ${a+1}`);
+    }
+    throw Error('Das Bike ist verbunden, antwortet aber nicht. Ist es eingeschaltet und die Avinox-App geschlossen?');
+  }
+}
+function limit(p,ms,msg){let t;return Promise.race([p,new Promise((_,r)=>t=setTimeout(()=>r(Error(msg)),ms))]).finally(()=>clearTimeout(t))}
+
+// Nur Lesebefehle: 57/13 Bereich, 57/14 Übersicht und Auswahl, 00/2a Dateiübertragung.
+async function rideRange(l){
+  const p=await l.request(0x57,0x13,[0]);if(p.length<9||p[0])throw Error('Unerwartete Antwort auf die Fahrtenliste: '+hex(p));
+  return[u32(p,1),u32(p,5)];
+}
+async function rideInfo(l,id){
+  const p=await l.request(0x57,0x14,[0,...le32(id)]);if(p.length<9||p[0])return null;
+  const start=u32(p,1),end=u32(p,5);return start&&end>=start?{id,start,end}:null;
+}
+async function download(l,id,progress){
+  const sel=await l.request(0x57,0x14,[1,...le32(id)]);if(!sel.length||sel[0])throw Error('Das Bike gibt diese Fahrt nicht frei: '+hex(sel));
+  const op=await l.request(0,0x2a,[8,7,...new TextEncoder().encode('/sdcard'),9,1,1+Math.floor(Math.random()*250)]);
+  if(!op.length||op[0])throw Error('Das Bike startet die Übertragung nicht: '+hex(op));
+  const want=`ride_rec_${id}.proto`,chunks=new Map();let size=-1,upto=-1,got=0,md=null,last=0;
+  const ack=(seq,p)=>l.send(encode(seq,0,0x2a,p,ACK)).catch(e=>log('Quittung fehlgeschlagen: '+e.message));
+  while(!md){
+    const f=await l.next(8000);if(!f)throw Error(`Übertragung abgebrochen, ${got} von ${size} Bytes. Bitte noch einmal versuchen.`);
+    if(f.src!==BIKE||f.set!==0||f.id!==0x2a||f.type!==PUSH||!f.p.length)continue;
+    const p=f.p;
+    if(p[0]===1&&p.length>=7&&p.length>=6+p[5]){
+      const name=new TextDecoder().decode(p.subarray(6,6+p[5]));if(name!==want)throw Error('Das Bike hat eine andere Datei angeboten.');
+      size=u32(p,1);if(size>5e7)throw Error('Unplausible Dateigröße: '+size);
+      ack(f.seq,[0,0,1,0x10,0,1,1]);log(`Fahrt ${id}: ${size} Bytes`);
+    }else if(p[0]===4&&size>=0&&p.length>5){
+      const i=u32(p,1);if(!chunks.has(i)){chunks.set(i,p.slice(5));got+=p.length-5}
+      while(chunks.has(upto+1))upto++;
+    }else if(p[0]===3&&p.length>=17){md=p.slice(1,17);ack(f.seq,[0])}
+    const now=Date.now();if(upto>=0&&now-last>=100){ack(0,[0,...le32(upto)]);last=now;progress(Math.min(99,got*100/size))}
+  }
+  const data=new Uint8Array(Math.max(0,size));let o=0;
+  for(let i=0;o<size;i++){const c=chunks.get(i);if(!c)throw Error(`Block ${i} fehlt. Bitte noch einmal versuchen.`);data.set(c.subarray(0,size-o),o);o+=c.length}
+  if(size<0||hex(md5(data))!==hex(md))throw Error('Prüfsumme stimmt nicht. Bitte noch einmal versuchen.');
+  log('Prüfsumme stimmt');return data;
+}
+function md5(d){
+  const S=[7,12,17,22,5,9,14,20,4,11,16,23,6,10,15,21],n=d.length,m=new Uint8Array((n+8>>>6)*64+64);m.set(d);m[n]=128;
+  const dv=new DataView(m.buffer);dv.setUint32(m.length-8,n*8>>>0,true);dv.setUint32(m.length-4,Math.floor(n/536870912),true);
+  const K=Array.from({length:64},(_,i)=>Math.floor(Math.abs(Math.sin(i+1))*4294967296)|0);
+  let h=[0x67452301,0xefcdab89|0,0x98badcfe|0,0x10325476];
+  for(let o=0;o<m.length;o+=64){
+    let[a,b,c,e]=h;
+    for(let i=0;i<64;i++){
+      const r=i>>4,f=[b&c|~b&e,e&b|~e&c,b^c^e,c^(b|~e)][r],g=[i,5*i+1,3*i+5,7*i][r]%16,x=a+f+K[i]+dv.getInt32(o+g*4,true)|0,s=S[r*4+i%4];
+      a=e;e=c;c=b;b=b+(x<<s|x>>>32-s)|0;
+    }
+    h=[h[0]+a|0,h[1]+b|0,h[2]+c|0,h[3]+e|0];
+  }
+  return Uint8Array.from(h.flatMap(le32));
+}
+
+// ---- Fahrtdatei ----
+function parseRide(b){
+  if(b.length<251||u32(b,0)!==0xA5A5A5A5)throw Error('Unbekanntes Dateiformat.');
+  const dv=new DataView(b.buffer,b.byteOffset,b.length),s=[];let p=251;
+  while(p+4<=b.length){
+    if(u16(b,p)!==0x02EB)throw Error('Unbekannter Datenblock an Stelle '+p);
+    const n=u16(b,p+2);s.push(fields(b,p+4,Math.min(p+4+n,b.length)));p+=n+6;
+  }
+  return{id:u32(b,6),start:u32(b,10),end:u32(b,14),up:dv.getFloat32(22,true),samples:s};
+}
+function fields(b,p,end){
+  const o={},vi=()=>{let v=0n,s=0n;for(;;){if(p>=end||s>63n)throw Error('Beschädigter Messwert');const c=b[p++];v|=BigInt(c&127)<<s;if(!(c&128))return v;s+=7n}};
+  while(p<end){const t=Number(vi()),k=t>>>3,w=t&7;
+    if(w===0)o[k]=Number(BigInt.asIntN(64,vi()));else if(w===1)p+=8;else if(w===5)p+=4;else if(w===2)p+=Number(vi());else throw Error('Unbekannter Feldtyp '+w)}
+  return o;
+}
+function summary(r){
+  const s=r.samples,v=(k,d=1)=>s.map(x=>(x[k]||0)/d),avg=a=>a.length?a.reduce((x,y)=>x+y,0)/a.length:0,max=a=>a.reduce((x,y)=>Math.max(x,y),0);
+  const bat=s.map(x=>x[71]).filter(Boolean),n=(x,d=0)=>x.toLocaleString('de-DE',{minimumFractionDigits:d,maximumFractionDigits:d});
+  const secs=r.end-r.start;
+  return[['Strecke',n(max(v(23,1000)),1)+' km'],['Dauer',dur(secs)],['Höhengewinn',n(r.up)+' m'],
+    ['Fahrerleistung Ø / max.',n(avg(v(13,100)))+' / '+n(max(v(13,100)))+' W'],['Motorleistung Ø / max.',n(avg(v(14,100)))+' / '+n(max(v(14,100)))+' W'],
+    ['Trittfrequenz Ø / max.',n(avg(v(9,100)))+' / '+n(max(v(9,100)))+' U/min'],['Akku',bat.length?bat[0]+' → '+bat[bat.length-1]+' %':'keine Werte'],['Messwerte',n(s.length)]];
+}
+const dur=s=>Math.floor(s/3600)+':'+String(Math.floor(s/60)%60).padStart(2,'0')+':'+String(s%60).padStart(2,'0');
+const date=t=>new Date(t*1000).toLocaleString('de-DE',{day:'2-digit',month:'2-digit',year:'numeric',hour:'2-digit',minute:'2-digit'});
+
+// ---- Oberfläche ----
+let link=null,busy=false,first=0,cursor=0,file=null;
+function refresh(){
+  const on=!!(link&&link.open);
+  $('connect').disabled=busy;$('connect').textContent=on?'Trennen':'Verbinden';$('connectAll').hidden=on;$('connectAll').disabled=busy;
+  $('ridesBox').hidden=!on&&!$('rides').children.length;$('more').hidden=cursor<first;$('more').disabled=busy||!on;
+  for(const b of $('rides').children)b.disabled=busy||!on;
+}
+async function work(fn){if(busy)return;busy=true;refresh();try{await fn()}catch(e){status(e.message||String(e),true)}finally{busy=false;$('prog').hidden=true;refresh()}}
+async function connect(all){
+  if(!navigator.bluetooth)return status('Dieser Browser kann kein Bluetooth. Auf dem iPhone bitte in Bluefy öffnen.',true);
+  const opt={optionalServices:[uuid('fff0')]};
+  if(all)opt.acceptAllDevices=true;else opt.filters=[{namePrefix:'AVINOX'},{namePrefix:'Avinox'}];
+  let d;try{d=await navigator.bluetooth.requestDevice(opt)}catch(e){return status('Kein Bike ausgewählt. ('+(e.message||e)+')',true)}
+  await work(async()=>{
+    status('Verbinde…');link=new Link(d);
+    try{await link.connect();const[a,b]=await rideRange(link);first=a;cursor=b;$('rides').replaceChildren();log(`Fahrten ${a} bis ${b}`);await list()}
+    catch(e){link.close();throw e}
+  });
+}
+async function list(){
+  status('Lese Fahrten…');
+  for(let n=0,tries=0;n<5&&tries<20&&cursor>=first&&cursor>0;cursor--,tries++){
+    const r=await rideInfo(link,cursor);if(!r)continue;n++;
+    const b=document.createElement('button');b.className='ride';b.disabled=true;
+    for(const t of[date(r.start),dur(r.end-r.start)]){const s=document.createElement('span');s.textContent=t;b.append(s)}
+    b.onclick=()=>work(()=>load(r));$('rides').append(b);$('ridesBox').hidden=false;
+  }
+  status($('rides').children.length?'Verbunden. Wähle eine Fahrt.':'Verbunden, aber keine Fahrten gefunden.');
+}
+async function load(r){
+  $('resBox').hidden=true;file=null;$('prog').value=0;$('prog').hidden=false;status('Lade Fahrt vom '+date(r.start)+'…');
+  let lock;try{lock=await navigator.wakeLock.request('screen')}catch(e){}
+  try{
+    const t=Date.now(),data=await download(link,r.id,x=>{$('prog').value=x;$('status').textContent=`Lade Fahrt… ${Math.floor(x)} %`});
+    file=new File([data],`Avinox-Fahrt-${r.id}.proto`,{type:'application/octet-stream'});file.bytes=data;
+    $('resTitle').textContent='Fahrt vom '+date(r.start);$('res').replaceChildren();$('resBox').hidden=false;
+    status(`Fahrt geladen (${Math.round((Date.now()-t)/1000)} s). Jetzt speichern.`);
+    try{for(const[k,v]of summary(parseRide(data))){const a=document.createElement('dt'),b=document.createElement('dd');a.textContent=k;b.textContent=v;$('res').append(a,b)}}
+    catch(e){status('Fahrt geladen, aber nicht lesbar: '+e.message+' Bitte trotzdem speichern.',true)}
+    $('resBox').scrollIntoView({block:'start'});
+  }finally{if(lock)lock.release().catch(()=>{})}
+}
+async function copy(text,ok){
+  try{await navigator.clipboard.writeText(text)}
+  catch(e){const t=document.createElement('textarea');t.value=text;document.body.append(t);t.select();const y=document.execCommand('copy');t.remove();if(!y)return status('Kopieren klappt nicht.',true)}
+  status(ok);
+}
+$('connect').onclick=()=>{if(link&&link.open){link.close();status('Getrennt.');refresh()}else connect(false)};
+$('connectAll').onclick=()=>connect(true);
+$('more').onclick=()=>work(list);
+$('save').onclick=async()=>{
+  if(!file)return;
+  if(navigator.canShare&&navigator.canShare({files:[file]})){
+    try{await navigator.share({files:[file]});return}catch(e){if(e.name==='AbortError')return;log('Teilen: '+e.message)}
+  }
+  const u=URL.createObjectURL(file),a=document.createElement('a');a.href=u;a.download=file.name;a.click();setTimeout(()=>URL.revokeObjectURL(u),60000);
+};
+$('copy').onclick=()=>{if(!file)return;let s='';const b=file.bytes;for(let i=0;i<b.length;i+=8192)s+=String.fromCharCode(...b.subarray(i,i+8192));copy(file.name+'\n'+btoa(s),'Fahrt als Text kopiert.')};
+$('copyLog').onclick=()=>copy(lines.join('\n'),'Protokoll kopiert.');
+log('AvinoxSync 1.0, Bluetooth '+(navigator.bluetooth?'verfügbar':'nicht verfügbar'));
+if(!navigator.bluetooth)status('Dieser Browser kann kein Bluetooth. Auf dem iPhone bitte in Bluefy öffnen.',true);
+</script></body></html>
