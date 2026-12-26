@@ -3,9 +3,9 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<title>AvinoxSync 1.0</title>
+<title>AvinoxSync 1.1</title>
 <!--
-AvinoxSync 1.0: liest Fahrten per Bluetooth vom Avinox-Antrieb. Unabhängiges Projekt, nicht von DJI/Avinox.
+AvinoxSync 1.1: liest Fahrten per Bluetooth vom Avinox-Antrieb. Unabhängiges Projekt, nicht von DJI/Avinox.
 Protokoll und Dateiformat portiert aus ZevoSync, https://github.com/Pr0zak/zevosync
 
 MIT License. Copyright (c) 2026 Pr0zak
@@ -44,12 +44,12 @@ ol{padding-left:22px;margin:0}[hidden]{display:none!important}
 </style>
 </head>
 <body><main>
-<h1>AvinoxSync</h1><div class="v">Version 1.0 · liest nur, ändert keine Einstellungen am Bike</div>
+<h1>AvinoxSync</h1><div class="v">Version 1.1 · liest nur, ändert keine Einstellungen am Bike</div>
 
 <section><h2>Bike verbinden</h2>
 <ol class="mut"><li>Avinox-App ganz schließen.</li><li>Bike einschalten und daneben bleiben.</li><li>Verbinden und das Gerät „AVINOX…“ wählen.</li></ol>
 <button class="p" id="connect">Verbinden</button>
-<button id="connectAll">Bike fehlt in der Liste: alle Geräte zeigen</button>
+<button id="connectAll">Bike fehlt in der Liste: anders suchen</button>
 <p id="status" role="status">Nicht verbunden.</p>
 <progress id="prog" max="100" value="0" aria-label="Fortschritt" hidden></progress>
 </section>
@@ -105,6 +105,19 @@ class Decoder{
 
 // ---- Bluetooth ----
 const uuid=v=>'0000'+v+'-0000-1000-8000-00805f9b34fb';
+// Bluefy meldet Fehler oft nur als Zahl, 2 steht für "nicht gefunden".
+const why=e=>e&&e.message?e.message:'Fehlercode '+String(e);
+// Bluefy kennt je nach Version nur eine der Schreibweisen einer UUID.
+async function find(what,get){
+  let err;
+  for(let a=0;a<2;a++){
+    for(const u of[uuid(what),uuid(what).toUpperCase(),what,what.toUpperCase()]){
+      try{const r=await limit(get(u),8000,'Zeit abgelaufen');if(r){log(`${what.toUpperCase()} gefunden`);return r}}catch(e){err=e}
+    }
+    log(`${what.toUpperCase()} nicht gefunden (${why(err)})`);if(!a)await sleep(1500);
+  }
+  return null;
+}
 class Link{
   constructor(device){this.device=device;this.q=[];this.wait=null;this.open=false;this.seq=Date.now()&0x7fff;this.dec=new Decoder();this.tx=Promise.resolve()}
   async connect(){
@@ -112,11 +125,17 @@ class Link{
     this.device.addEventListener('gattserverdisconnected',this.lost);
     const g=await limit(this.device.gatt.connect(),20000,'Das Bike antwortet nicht.');
     log('Verbunden, suche Dienst FFF0');
-    const s=await limit(g.getPrimaryService(uuid('fff0')),15000,'Dienst FFF0 nicht gefunden.');
-    this.w=await limit(s.getCharacteristic(uuid('fff5')),10000,'FFF5 nicht gefunden.');
-    this.n=await limit(s.getCharacteristic(uuid('fff4')),10000,'FFF4 nicht gefunden.');
+    const s=await find('fff0',u=>g.getPrimaryService(u));
+    if(!s){
+      try{log('Sichtbare Dienste: '+((await limit(g.getPrimaryServices(),8000,'Zeit abgelaufen')).map(x=>x.uuid).join(', ')||'keine'))}
+      catch(e){log('Dienste lassen sich nicht auflisten ('+why(e)+')')}
+      throw Error('Verbunden, aber der Datendienst des Bikes ist nicht sichtbar. Bitte Protokoll schicken.');
+    }
+    this.w=await find('fff5',u=>s.getCharacteristic(u));
+    this.n=await find('fff4',u=>s.getCharacteristic(u));
+    if(!this.w||!this.n)throw Error('Der Datendienst ist unvollständig. Bitte Protokoll schicken.');
     this.n.addEventListener('characteristicvaluechanged',e=>{
-      const v=e.target.value;
+      const v=(e.target&&e.target.value)||this.n.value;if(!v)return;
       for(const f of this.dec.push(new Uint8Array(v.buffer,v.byteOffset,v.byteLength)))this.q.push(f);
       if(this.wait)this.wait();
     });
@@ -125,7 +144,13 @@ class Link{
   }
   close(){this.open=false;this.device.removeEventListener('gattserverdisconnected',this.lost);try{this.device.gatt.disconnect()}catch(e){}}
   send(f){
-    const run=()=>this.w.writeValueWithoutResponse?this.w.writeValueWithoutResponse(f):this.w.writeValue(f);
+    const run=async()=>{
+      const all=['writeValueWithoutResponse','writeValue','writeValueWithResponse'].filter(m=>typeof this.w[m]==='function');
+      if(this.how)return this.w[this.how](f);
+      let err=Error('Keine Schreibfunktion');
+      for(const m of all)try{await this.w[m](f);this.how=m;log('Senden mit '+m);return}catch(e){err=e;log(`${m} klappt nicht (${why(e)})`)}
+      throw err;
+    };
     const r=this.tx.then(run);this.tx=r.catch(()=>{});return r;
   }
   async next(ms){
@@ -164,7 +189,7 @@ async function download(l,id,progress){
   const op=await l.request(0,0x2a,[8,7,...new TextEncoder().encode('/sdcard'),9,1,1+Math.floor(Math.random()*250)]);
   if(!op.length||op[0])throw Error('Das Bike startet die Übertragung nicht: '+hex(op));
   const want=`ride_rec_${id}.proto`,chunks=new Map();let size=-1,upto=-1,got=0,md=null,last=0;
-  const ack=(seq,p)=>l.send(encode(seq,0,0x2a,p,ACK)).catch(e=>log('Quittung fehlgeschlagen: '+e.message));
+  const ack=(seq,p)=>l.send(encode(seq,0,0x2a,p,ACK)).catch(e=>log('Quittung fehlgeschlagen: '+why(e)));
   while(!md){
     const f=await l.next(8000);if(!f)throw Error(`Übertragung abgebrochen, ${got} von ${size} Bytes. Bitte noch einmal versuchen.`);
     if(f.src!==BIKE||f.set!==0||f.id!==0x2a||f.type!==PUSH||!f.p.length)continue;
@@ -235,12 +260,14 @@ function refresh(){
   $('ridesBox').hidden=!on&&!$('rides').children.length;$('more').hidden=cursor<first;$('more').disabled=busy||!on;
   for(const b of $('rides').children)b.disabled=busy||!on;
 }
-async function work(fn){if(busy)return;busy=true;refresh();try{await fn()}catch(e){status(e.message||String(e),true)}finally{busy=false;$('prog').hidden=true;refresh()}}
+async function work(fn){if(busy)return;busy=true;refresh();try{await fn()}catch(e){status(why(e),true)}finally{busy=false;$('prog').hidden=true;refresh()}}
 async function connect(all){
   if(!navigator.bluetooth)return status('Dieser Browser kann kein Bluetooth. Auf dem iPhone bitte in Bluefy öffnen.',true);
-  const opt={optionalServices:[uuid('fff0')]};
-  if(all)opt.acceptAllDevices=true;else opt.filters=[{namePrefix:'AVINOX'},{namePrefix:'Avinox'}];
-  let d;try{d=await navigator.bluetooth.requestDevice(opt)}catch(e){return status('Kein Bike ausgewählt. ('+(e.message||e)+')',true)}
+  // Bluefy gibt nur Dienste frei, die in den Filtern stehen; optionalServices allein reicht dort nicht.
+  const names=[{namePrefix:'AVINOX'},{namePrefix:'Avinox'}],svc={services:[uuid('fff0')]};
+  const opt={optionalServices:[uuid('fff0')],filters:all?[svc]:[...names,svc]};
+  log('Suche '+(all?'nur nach Dienst':'nach Name und Dienst'));
+  let d;try{d=await navigator.bluetooth.requestDevice(opt)}catch(e){return status('Kein Bike ausgewählt oder gefunden. ('+why(e)+')',true)}
   await work(async()=>{
     status('Verbinde…');link=new Link(d);
     try{await link.connect();const[a,b]=await rideRange(link);first=a;cursor=b;$('rides').replaceChildren();log(`Fahrten ${a} bis ${b}`);await list()}
@@ -281,12 +308,12 @@ $('more').onclick=()=>work(list);
 $('save').onclick=async()=>{
   if(!file)return;
   if(navigator.canShare&&navigator.canShare({files:[file]})){
-    try{await navigator.share({files:[file]});return}catch(e){if(e.name==='AbortError')return;log('Teilen: '+e.message)}
+    try{await navigator.share({files:[file]});return}catch(e){if(e.name==='AbortError')return;log('Teilen: '+why(e))}
   }
   const u=URL.createObjectURL(file),a=document.createElement('a');a.href=u;a.download=file.name;a.click();setTimeout(()=>URL.revokeObjectURL(u),60000);
 };
 $('copy').onclick=()=>{if(!file)return;let s='';const b=file.bytes;for(let i=0;i<b.length;i+=8192)s+=String.fromCharCode(...b.subarray(i,i+8192));copy(file.name+'\n'+btoa(s),'Fahrt als Text kopiert.')};
 $('copyLog').onclick=()=>copy(lines.join('\n'),'Protokoll kopiert.');
-log('AvinoxSync 1.0, Bluetooth '+(navigator.bluetooth?'verfügbar':'nicht verfügbar'));
+log('AvinoxSync 1.1, Bluetooth '+(navigator.bluetooth?'verfügbar':'nicht verfügbar'));
 if(!navigator.bluetooth)status('Dieser Browser kann kein Bluetooth. Auf dem iPhone bitte in Bluefy öffnen.',true);
 </script></body></html>
