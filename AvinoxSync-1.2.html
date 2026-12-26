@@ -3,9 +3,9 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<title>AvinoxSync 1.1</title>
+<title>AvinoxSync 1.2</title>
 <!--
-AvinoxSync 1.1: liest Fahrten per Bluetooth vom Avinox-Antrieb. Unabhängiges Projekt, nicht von DJI/Avinox.
+AvinoxSync 1.2: liest Fahrten per Bluetooth vom Avinox-Antrieb. Unabhängiges Projekt, nicht von DJI/Avinox.
 Protokoll und Dateiformat portiert aus ZevoSync, https://github.com/Pr0zak/zevosync
 
 MIT License. Copyright (c) 2026 Pr0zak
@@ -44,12 +44,12 @@ ol{padding-left:22px;margin:0}[hidden]{display:none!important}
 </style>
 </head>
 <body><main>
-<h1>AvinoxSync</h1><div class="v">Version 1.1 · liest nur, ändert keine Einstellungen am Bike</div>
+<h1>AvinoxSync</h1><div class="v">Version 1.2 · liest nur, ändert keine Einstellungen am Bike</div>
 
 <section><h2>Bike verbinden</h2>
-<ol class="mut"><li>Avinox-App ganz schließen.</li><li>Bike einschalten und daneben bleiben.</li><li>Verbinden und das Gerät „AVINOX…“ wählen.</li></ol>
+<ol class="mut"><li>Avinox-App ganz schließen, Bike ausschalten.</li><li>„Verbinden“ antippen, die Geräteliste offen lassen.</li><li>Jetzt das Bike einschalten und „AVINOX…“ sofort wählen.</li></ol>
 <button class="p" id="connect">Verbinden</button>
-<button id="connectAll">Bike fehlt in der Liste: anders suchen</button>
+<div id="alt"><p class="mut">Bike fehlt in der Liste oder der Datendienst wird nicht gefunden? Dann der Reihe nach:</p><button id="known" hidden>Schon bekanntes Bike verbinden</button><button id="byService">Suche 2: Name und Dienst</button><button id="byAll">Suche 3: alle Geräte zeigen</button></div>
 <p id="status" role="status">Nicht verbunden.</p>
 <progress id="prog" max="100" value="0" aria-label="Fortschritt" hidden></progress>
 </section>
@@ -256,18 +256,27 @@ const date=t=>new Date(t*1000).toLocaleString('de-DE',{day:'2-digit',month:'2-di
 let link=null,busy=false,first=0,cursor=0,file=null;
 function refresh(){
   const on=!!(link&&link.open);
-  $('connect').disabled=busy;$('connect').textContent=on?'Trennen':'Verbinden';$('connectAll').hidden=on;$('connectAll').disabled=busy;
+  $('connect').disabled=busy;$('connect').textContent=on?'Trennen':'Verbinden';$('alt').hidden=on;for(const b of $('alt').querySelectorAll('button'))b.disabled=busy;
   $('ridesBox').hidden=!on&&!$('rides').children.length;$('more').hidden=cursor<first;$('more').disabled=busy||!on;
   for(const b of $('rides').children)b.disabled=busy||!on;
 }
 async function work(fn){if(busy)return;busy=true;refresh();try{await fn()}catch(e){status(why(e),true)}finally{busy=false;$('prog').hidden=true;refresh()}}
-async function connect(all){
+async function connect(mode){
   if(!navigator.bluetooth)return status('Dieser Browser kann kein Bluetooth. Auf dem iPhone bitte in Bluefy öffnen.',true);
-  // Bluefy gibt nur Dienste frei, die in den Filtern stehen; optionalServices allein reicht dort nicht.
-  const names=[{namePrefix:'AVINOX'},{namePrefix:'Avinox'}],svc={services:[uuid('fff0')]};
-  const opt={optionalServices:[uuid('fff0')],filters:all?[svc]:[...names,svc]};
-  log('Suche '+(all?'nur nach Dienst':'nach Name und Dienst'));
+  // Laut Berichten gibt Bluefy nur Dienste aus den Filtern frei. Ein Dienstfilter kann das Bike aber ausblenden,
+  // deshalb gibt es beide Suchen.
+  const names=[{namePrefix:'AVINOX'},{namePrefix:'Avinox'}],opt={optionalServices:[uuid('fff0')]};
+  if(mode==='all')opt.acceptAllDevices=true;else opt.filters=mode==='service'?[...names,{services:[uuid('fff0')]}]:names;
+  log('Suche: '+{name:'nur Name',service:'Name und Dienst',all:'alle Geräte'}[mode]);
   let d;try{d=await navigator.bluetooth.requestDevice(opt)}catch(e){return status('Kein Bike ausgewählt oder gefunden. ('+why(e)+')',true)}
+  await openBike(d);
+}
+async function known(){
+  let d;try{d=(await navigator.bluetooth.getDevices()).find(x=>/^avinox/i.test(x.name||''))}catch(e){log('Bekannte Geräte: '+why(e))}
+  if(!d)return status('Der Browser kennt noch kein Bike. Bitte „Verbinden“ nutzen.',true);
+  log('Bekanntes Bike');await openBike(d);
+}
+async function openBike(d){
   await work(async()=>{
     status('Verbinde…');link=new Link(d);
     try{await link.connect();const[a,b]=await rideRange(link);first=a;cursor=b;$('rides').replaceChildren();log(`Fahrten ${a} bis ${b}`);await list()}
@@ -302,8 +311,9 @@ async function copy(text,ok){
   catch(e){const t=document.createElement('textarea');t.value=text;document.body.append(t);t.select();const y=document.execCommand('copy');t.remove();if(!y)return status('Kopieren klappt nicht.',true)}
   status(ok);
 }
-$('connect').onclick=()=>{if(link&&link.open){link.close();status('Getrennt.');refresh()}else connect(false)};
-$('connectAll').onclick=()=>connect(true);
+$('connect').onclick=()=>{if(link&&link.open){link.close();status('Getrennt.');refresh()}else connect('name')};
+$('byService').onclick=()=>connect('service');$('byAll').onclick=()=>connect('all');$('known').onclick=known;
+$('known').hidden=!(navigator.bluetooth&&navigator.bluetooth.getDevices);
 $('more').onclick=()=>work(list);
 $('save').onclick=async()=>{
   if(!file)return;
@@ -314,6 +324,6 @@ $('save').onclick=async()=>{
 };
 $('copy').onclick=()=>{if(!file)return;let s='';const b=file.bytes;for(let i=0;i<b.length;i+=8192)s+=String.fromCharCode(...b.subarray(i,i+8192));copy(file.name+'\n'+btoa(s),'Fahrt als Text kopiert.')};
 $('copyLog').onclick=()=>copy(lines.join('\n'),'Protokoll kopiert.');
-log('AvinoxSync 1.1, Bluetooth '+(navigator.bluetooth?'verfügbar':'nicht verfügbar'));
+log('AvinoxSync 1.2, Bluetooth '+(navigator.bluetooth?'verfügbar':'nicht verfügbar'));
 if(!navigator.bluetooth)status('Dieser Browser kann kein Bluetooth. Auf dem iPhone bitte in Bluefy öffnen.',true);
 </script></body></html>
